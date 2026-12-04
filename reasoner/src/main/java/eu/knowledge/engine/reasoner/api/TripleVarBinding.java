@@ -26,6 +26,11 @@ public class TripleVarBinding {
 	 */
 	private Map<Var, TripleNode> variableTripleVarMapping;
 
+	/**
+	 * Cached hash code (0 means not yet calculated), reset when the binding changes.
+	 */
+	private int hashCodeValue = 0;
+
 	public TripleVarBinding() {
 		tripleVarMapping = new HashMap<>(6, 1.0f);
 		variableTripleVarMapping = new HashMap<>(4, 1.0f);
@@ -83,6 +88,7 @@ public class TripleVarBinding {
 
 		tripleVarMapping.put(aTripleVar, aLiteral);
 		variableTripleVarMapping.put((Var) aTripleVar.node, aTripleVar);
+		this.hashCodeValue = 0;
 	}
 
 	public void put(TripleNode aTripleVar, String aLiteral) {
@@ -187,10 +193,13 @@ public class TripleVarBinding {
 
 	@Override
 	public int hashCode() {
-		final int prime = 31;
-		int result = 1;
-		result = prime * result + ((tripleVarMapping == null) ? 0 : tripleVarMapping.hashCode());
-		return result;
+		int h = this.hashCodeValue;
+		if (h == 0) {
+			final int prime = 31;
+			h = prime + ((tripleVarMapping == null) ? 0 : tripleVarMapping.hashCode());
+			this.hashCodeValue = h;
+		}
+		return h;
 	}
 
 	@Override
@@ -202,6 +211,9 @@ public class TripleVarBinding {
 			return false;
 		}
 		TripleVarBinding other = (TripleVarBinding) obj;
+		if (this.hashCodeValue != 0 && other.hashCodeValue != 0 && this.hashCodeValue != other.hashCodeValue) {
+			return false;
+		}
 		if (tripleVarMapping == null) {
 			if (other.tripleVarMapping != null) {
 				return false;
@@ -257,6 +269,7 @@ public class TripleVarBinding {
 			this.variableTripleVarMapping.put((Var) tv.node, tv);
 		}
 		this.tripleVarMapping.putAll(aTripleVarMapping);
+		this.hashCodeValue = 0;
 	}
 
 	public boolean isEmpty() {
