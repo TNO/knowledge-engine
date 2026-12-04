@@ -1,8 +1,10 @@
 package eu.knowledge.engine.reasoner.rulenode;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -11,6 +13,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.apache.jena.graph.Node;
+import org.apache.jena.sparql.core.Var;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,6 +82,15 @@ public class BindingSetStore {
 		return changed;
 	}
 
+	/**
+	 * @return all binding sets (one per neighbor and match) that were contributed
+	 *         to this store.
+	 */
+	public java.util.List<TripleVarBindingSet> getAllNeighborBindingSets() {
+		return this.neighborBindingSet.values().stream().flatMap(m -> m.values().stream())
+				.collect(Collectors.toList());
+	}
+
 	public boolean haveAllNeighborsContributed() {
 		return this.neighborBindingSet.keySet()
 				.containsAll(neighbors.stream().map(x -> x.getRule()).collect(Collectors.toSet()));
@@ -109,6 +121,14 @@ public class BindingSetStore {
 			Set<CombiMatch> someCombiMatches, Map<BaseRule, Map<Match, TripleVarBindingSet>> someNeighborBS) {
 		var combinedTVBS = new TripleVarBindingSet(aGraphPattern);
 
+		// Many combi matches share (parts of) the same binding sets. We cache the
+		// partial results per sequence of binding sets, so those joins are only done
+		// once, and skip combi matches as soon as a partial join is empty.
+		Map<List<Integer>, TripleVarBindingSet> prefixCache = new HashMap<>();
+		Map<TripleVarBindingSet, Integer> ids = new IdentityHashMap<>();
+		Set<List<Integer>> completedCombinations = new HashSet<>();
+		long[] cachedBindings = new long[1];
+
 		AtomicLong i = new AtomicLong(0);
 		int size = someCombiMatches.size();
 
@@ -116,8 +136,7 @@ public class BindingSetStore {
 			i.incrementAndGet();
 			LOG.trace("Creating binding set for combi match of {} rules: {}/{}", cMatch.size(), i.get(), size);
 
-			// keep separate binding set per combi match
-			var cMatchTVBS = new TripleVarBindingSet(aGraphPattern);
+			Set<TripleVarBindingSet> toCombine = Collections.newSetFromMap(new IdentityHashMap<>());
 
 			for (Entry<BaseRule, Set<Match>> cEntry : cMatch.entrySet()) {
 				BaseRule aNeighborRule = cEntry.getKey();
@@ -128,18 +147,105 @@ public class BindingSetStore {
 						TripleVarBindingSet tvbs = matchToBS.get(cSingleMatch);
 
 						if (tvbs != null)
-							cMatchTVBS = cMatchTVBS.combine(tvbs);
+							toCombine.add(tvbs);
 					}
 				}
 			}
 
+			if (toCombine.isEmpty())
+				return;
+
+			var cMatchTVBS = combineSmallestFirst(new ArrayList<>(toCombine), ids, prefixCache,
+					completedCombinations, cachedBindings);
+
 			// addAll instead of merge, because different combi matches do not need to be
 			// combined.
-			combinedTVBS.addAll(cMatchTVBS.getBindings());
+			if (cMatchTVBS != null)
+				combinedTVBS.addAll(cMatchTVBS.getBindings());
 		});
 
 		return combinedTVBS;
 
+	}
+
+	private static final long MAX_CACHED_BINDINGS = 2_000_000;
+
+	/**
+	 * Combines the given binding sets, always picking next the smallest binding set
+	 * that shares a variable with the result so far (or else the smallest one), to
+	 * keep intermediate results small. The order is deterministic, so combi matches
+	 * that start with the same binding sets reuse the cached partial results.
+	 * 
+	 * @return the combined binding set or {@code null} when it is empty or when the
+	 *         same combination was already combined before.
+	 */
+	private TripleVarBindingSet combineSmallestFirst(List<TripleVarBindingSet> someBindingSets,
+			Map<TripleVarBindingSet, Integer> ids, Map<List<Integer>, TripleVarBindingSet> prefixCache,
+			Set<List<Integer>> completedCombinations, long[] cachedBindings) {
+
+		for (TripleVarBindingSet bs : someBindingSets) {
+			if (bs.isEmpty())
+				return null;
+			ids.computeIfAbsent(bs, x -> ids.size());
+		}
+
+		var remaining = new ArrayList<>(someBindingSets);
+		var key = new ArrayList<Integer>();
+		TripleVarBindingSet result = null;
+		Set<Var> resultVars = new HashSet<>();
+
+		while (!remaining.isEmpty()) {
+			TripleVarBindingSet best = null;
+			boolean bestShares = false;
+			for (TripleVarBindingSet candidate : remaining) {
+				boolean shares = result == null || !Collections.disjoint(resultVars, getBoundVars(candidate));
+				if (best == null || (shares && !bestShares)
+						|| (shares == bestShares && isSmaller(candidate, best, ids))) {
+					best = candidate;
+					bestShares = shares;
+				}
+			}
+			remaining.remove(best);
+			key.add(ids.get(best));
+
+			if (result == null) {
+				result = best;
+			} else {
+				var cached = prefixCache.get(key);
+				if (cached == null) {
+					cached = result.combine(best);
+					if (cachedBindings[0] < MAX_CACHED_BINDINGS) {
+						prefixCache.put(new ArrayList<>(key), cached);
+						cachedBindings[0] += cached.getBindings().size();
+					}
+				}
+				result = cached;
+			}
+
+			if (result.isEmpty())
+				return null;
+			resultVars.addAll(getBoundVars(best));
+		}
+		// different combi matches can consist of exactly the same binding sets, which
+		// then give the same bindings that were already added to the result.
+		if (!completedCombinations.add(key))
+			return null;
+		return result;
+	}
+
+	private static boolean isSmaller(TripleVarBindingSet a, TripleVarBindingSet b, Map<TripleVarBindingSet, Integer> ids) {
+		int sizeA = a.getBindings().size();
+		int sizeB = b.getBindings().size();
+		return sizeA < sizeB || (sizeA == sizeB && ids.get(a) < ids.get(b));
+	}
+
+	/**
+	 * @return the variables that are actually bound in the first binding of the
+	 *         given set (the graph pattern of a binding set usually has many more
+	 *         variables).
+	 */
+	private static Set<Var> getBoundVars(TripleVarBindingSet aBindingSet) {
+		return aBindingSet.getBindings().iterator().next().getVars();
 	}
 
 	/**

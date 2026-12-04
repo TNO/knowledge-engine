@@ -28,6 +28,21 @@ public class Binding extends HashMap<Var, Node> {
 		}
 	}
 
+	private static final int NODE_CACHE_SIZE = 200_000;
+	private static final java.util.concurrent.ConcurrentHashMap<String, Node> NODE_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** Parsing SSE strings is expensive and the same values occur very often. */
+	private static Node parseNode(String val) {
+		Node n = NODE_CACHE.get(val);
+		if (n == null) {
+			n = SSE.parseNode(val);
+			if (NODE_CACHE.size() >= NODE_CACHE_SIZE)
+				NODE_CACHE.clear();
+			NODE_CACHE.put(val, n);
+		}
+		return n;
+	}
+
 	public Binding(Var variable, Node lit) {
 		super();
 		if (!lit.isConcrete())
@@ -37,7 +52,7 @@ public class Binding extends HashMap<Var, Node> {
 	}
 
 	public Binding(String variable, String val) {
-		this(Var.alloc(variable), (Node) SSE.parseNode(val));
+		this(Var.alloc(variable), parseNode(val));
 	}
 
 	public Binding(Binding b) {
@@ -58,7 +73,7 @@ public class Binding extends HashMap<Var, Node> {
 	}
 
 	public Node put(String variable, String val) {
-		Node n = SSE.parseNode(val);
+		Node n = parseNode(val);
 		if (!n.isConcrete())
 			throw new IllegalArgumentException(
 					"Binding values should be concrete nodes (either RDF literals or RDF URIs).");

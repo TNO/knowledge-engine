@@ -237,6 +237,7 @@ public class ReasonerProcessor extends SingleInteractionProcessor {
 				continueReasoningBackward(incomingBS);
 		}).exceptionally((Throwable t) -> {
 			LOG.error(msg, t);
+			this.finalBindingSetFuture.completeExceptionally(t);
 			return null;
 		});
 
@@ -340,6 +341,7 @@ public class ReasonerProcessor extends SingleInteractionProcessor {
 
 		}).exceptionally((Throwable t) -> {
 			LOG.error(msg, t);
+			this.finalBindingSetFuture.completeExceptionally(t);
 			return null;
 		});
 
