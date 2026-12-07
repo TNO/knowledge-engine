@@ -1,7 +1,9 @@
 package eu.knowledge.engine.smartconnector.api;
 
 import java.util.Objects;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -58,24 +60,47 @@ public class GraphPattern {
 	public GraphPattern(PrefixMapping aPrefixMapping, String... somePatternFragments) throws IllegalArgumentException {
 		String patternWithPrefixes = String.join("", somePatternFragments);
 
-		// First we parse the graph pattern with the given prefixes.
-		ElementPathBlock epb;
-		try {
-			epb = this.parseGraphPattern(aPrefixMapping, patternWithPrefixes);
-		} catch (ParseException e) {
-			throw new IllegalArgumentException(String.format("Invalid graph pattern: %s", patternWithPrefixes), e);
-		}
+		// Parsing is expensive and the same patterns are created over and over again
+		// (e.g. for every metadata update), so we cache the results.
+		String canonicalKey = aPrefixMapping.getNsPrefixMap() + "\u0000" + patternWithPrefixes;
+		String canonical = CANONICAL_PATTERNS.get(canonicalKey);
+		if (canonical == null) {
+			// First we parse the graph pattern with the given prefixes.
+			ElementPathBlock epb;
+			try {
+				epb = parseGraphPattern(aPrefixMapping, patternWithPrefixes);
+			} catch (ParseException e) {
+				throw new IllegalArgumentException(String.format("Invalid graph pattern: %s", patternWithPrefixes), e);
+			}
 
-		// From this, we serialize it to a canonical pattern with full IRIs.
-		this.pattern = GraphPatternSerialization.serialize(epb);
+			// From this, we serialize it to a canonical pattern with full IRIs.
+			canonical = GraphPatternSerialization.serialize(epb);
+			putBounded(CANONICAL_PATTERNS, canonicalKey, canonical);
+		}
+		this.pattern = canonical;
 
 		// Then we parse it from the canonical pattern to an ElementPathBlock again
-		// (we cache this object).
-		try {
-			this.epb = this.parseGraphPattern(new PrefixMappingZero(), this.pattern);
-		} catch (ParseException e) {
-			throw new IllegalArgumentException(String.format("Invalid graph pattern: %s", this.pattern), e);
+		// (we cache this object, which is only read and never modified).
+		ElementPathBlock cached = PARSED_PATTERNS.get(this.pattern);
+		if (cached == null) {
+			try {
+				cached = parseGraphPattern(new PrefixMappingZero(), this.pattern);
+			} catch (ParseException e) {
+				throw new IllegalArgumentException(String.format("Invalid graph pattern: %s", this.pattern), e);
+			}
+			putBounded(PARSED_PATTERNS, this.pattern, cached);
 		}
+		this.epb = cached;
+	}
+
+	private static final int MAX_CACHE_SIZE = 10000;
+	private static final Map<String, String> CANONICAL_PATTERNS = new ConcurrentHashMap<>();
+	private static final Map<String, ElementPathBlock> PARSED_PATTERNS = new ConcurrentHashMap<>();
+
+	private static <V> void putBounded(Map<String, V> aCache, String aKey, V aValue) {
+		if (aCache.size() >= MAX_CACHE_SIZE)
+			aCache.clear();
+		aCache.put(aKey, aValue);
 	}
 
 	/**
@@ -129,7 +154,7 @@ public class GraphPattern {
 		return this.epb;
 	}
 
-	private ElementPathBlock parseGraphPattern(PrefixMapping prefixes, String pattern) throws ParseException {
+	private static ElementPathBlock parseGraphPattern(PrefixMapping prefixes, String pattern) throws ParseException {
 		ElementGroup eg;
 		String queryString = "SELECT * {" + pattern + "}";
 

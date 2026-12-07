@@ -105,6 +105,13 @@ public abstract class AntRuleNode extends RuleNode implements AntSide {
 		return this.resultBindingSetInput.get();
 	}
 
+	/**
+	 * @return the binding sets as received from each neighbor, per match.
+	 */
+	public java.util.List<TripleVarBindingSet> getAllResultBindingSets() {
+		return this.resultBindingSetInput.getAllNeighborBindingSets();
+	}
+
 	@Override
 	public Set<RuleNode> getAllSameLoopNeighbors() {
 		return new HashSet<>();

@@ -419,7 +419,8 @@ public class BaseRule {
 
 		List<CombiMatch> biggestMatches = new ArrayList<>();
 		List<CombiMatch> smallerMatches = new ArrayList<>();
-		List<CombiMatch> toBeAddedToBiggestMatches = null, toBeAddedToSmallerMatches = null;
+		IndexedCombiMatches toBeAddedToBiggestMatches = null;
+		List<CombiMatch> toBeAddedToSmallerMatches = null;
 		Set<Integer> toBeDemotedMatchIndices = null;
 
 		Iterator<Map.Entry<TriplePattern, Set<CombiMatch>>> triplePatternMatchesIter = combiMatchesPerTriple.entrySet()
@@ -441,7 +442,7 @@ public class BaseRule {
 
 			Set<CombiMatch> candidateCombiMatches = currentTriplePatternMatches.getValue();
 
-			toBeAddedToBiggestMatches = new ArrayList<>();
+			toBeAddedToBiggestMatches = new IndexedCombiMatches();
 			toBeAddedToSmallerMatches = new ArrayList<>();
 			toBeDemotedMatchIndices = new HashSet<>();
 
@@ -514,7 +515,7 @@ public class BaseRule {
 			}
 
 			// add all toBeAddedMatches
-			biggestMatches.addAll(toBeAddedToBiggestMatches);
+			biggestMatches.addAll(toBeAddedToBiggestMatches.all);
 			smallerMatches.addAll(toBeAddedToSmallerMatches);
 		}
 
@@ -547,15 +548,64 @@ public class BaseRule {
 		}
 	}
 
-	private static boolean isSubCombiMatch(CombiMatch aSmallerMatch, List<CombiMatch> toBeAddedToBiggestMatches) {
+	private static boolean isSubCombiMatch(CombiMatch aSmallerMatch, IndexedCombiMatches someBiggerMatches) {
+		return someBiggerMatches.containsSuperMatchOf(aSmallerMatch);
+	}
 
-		for (CombiMatch combiMatch : toBeAddedToBiggestMatches) {
-			if (combiMatch.isSubMatch(aSmallerMatch)) {
-				return true;
-			}
+	private record MatchedPair(BaseRule rule, TriplePattern target, TriplePattern candidate) {
+	}
+
+	/**
+	 * A list of combi matches that is indexed on the (rule, target triple pattern,
+	 * candidate triple pattern) pairs they contain. A combi match can only be a
+	 * sub combi match of another if the other contains all its pairs, so we only
+	 * have to check the (shortest) bucket of one pair instead of all combi matches.
+	 */
+	private static class IndexedCombiMatches {
+		final List<CombiMatch> all = new ArrayList<>();
+		private final Map<MatchedPair, java.util.BitSet> index = new HashMap<>();
+
+		boolean add(CombiMatch aCombiMatch) {
+			int id = all.size();
+			all.add(aCombiMatch);
+			for (var pair : pairs(aCombiMatch))
+				index.computeIfAbsent(pair, k -> new java.util.BitSet()).set(id);
+			return true;
 		}
 
-		return false;
+		boolean containsSuperMatchOf(CombiMatch aSmallerMatch) {
+			java.util.BitSet candidates = null;
+			for (var pair : pairs(aSmallerMatch)) {
+				java.util.BitSet bucket = index.get(pair);
+				if (bucket == null)
+					return false;
+				if (candidates == null)
+					candidates = (java.util.BitSet) bucket.clone();
+				else
+					candidates.and(bucket);
+				if (candidates.isEmpty())
+					return false;
+			}
+			if (candidates == null) {
+				for (CombiMatch combiMatch : all)
+					if (combiMatch.isSubMatch(aSmallerMatch))
+						return true;
+				return false;
+			}
+			for (int i = candidates.nextSetBit(0); i >= 0; i = candidates.nextSetBit(i + 1))
+				if (all.get(i).isSubMatch(aSmallerMatch))
+					return true;
+			return false;
+		}
+
+		private static Set<MatchedPair> pairs(CombiMatch aCombiMatch) {
+			Set<MatchedPair> result = new HashSet<>();
+			for (var entry : aCombiMatch.entrySet())
+				for (Match m : entry.getValue())
+					for (var mp : m.getMatchingPatterns().entrySet())
+						result.add(new MatchedPair(entry.getKey(), mp.getKey(), mp.getValue()));
+			return result;
+		}
 	}
 
 	private static void printCombiMatchesPerTriple(BaseRule aTargetRule,

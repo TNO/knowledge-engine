@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import org.apache.jena.graph.Node;
 import org.apache.jena.sparql.core.Var;
@@ -18,8 +18,8 @@ import eu.knowledge.engine.reasoner.Match;
 
 public class TripleVarBindingSet {
 
-	private static final int PROGRESS_MILESTONE_SIZE = 1000;
 	private static final int LARGE_BS_SIZE = 300000;
+	private static final int PARALLEL_THRESHOLD = 5000;
 	private Set<TriplePattern> graphPattern;
 	private Set<TripleVarBinding> bindings;
 	private Set<TripleNode> tripleVarsCache;
@@ -207,46 +207,105 @@ public class TripleVarBindingSet {
 		if (totalCount > LARGE_BS_SIZE)
 			LOG.warn("Merging 2 large BindingSets ({} * {} = {}). This can take some time.",
 					aBindingSet.getBindings().size(), this.getBindings().size(), totalCount);
-		TripleVarBindingSet gbs = new TripleVarBindingSet(this.graphPattern, (int) totalCount);
+		// do not pre-size on the cross product size, the join result is usually much
+		// smaller.
+		TripleVarBindingSet gbs = new TripleVarBindingSet(this.graphPattern);
+		List<Var> joinVars = List.of();
 
 		if (this.bindings.isEmpty()) {
 			gbs.addAll(aBindingSet.getBindings());
-		} else {
+		} else if (!aBindingSet.getBindings().isEmpty()) {
 
-			Set<Var> overlappingVars = new HashSet<Var>();
-			if (this.bindings.size() > 0 && aBindingSet.getBindings().size() > 0) {
-				Set<Var> vars1 = this.getVariables();
-				Set<Var> vars2 = aBindingSet.getVariables();
-				overlappingVars.addAll(vars1);
-				overlappingVars.retainAll(vars2);
-			}
+			// The graph pattern of a binding set often has many more variables than are
+			// actually bound in its bindings, so look at the variables that really occur.
+			Set<Var> boundInAllThis = new HashSet<>();
+			Set<Var> boundInSomeThis = new HashSet<>();
+			boundVars(this.bindings, boundInAllThis, boundInSomeThis);
+			Set<Var> boundInAllOther = new HashSet<>();
+			Set<Var> boundInSomeOther = new HashSet<>();
+			boundVars(aBindingSet.getBindings(), boundInAllOther, boundInSomeOther);
 
-			// Cartesian product is the base case
-			AtomicLong progress = new AtomicLong(0);
+			// variables that must be checked for conflicts
+			final Set<Var> overlappingVars = new HashSet<>(boundInSomeThis);
+			overlappingVars.retainAll(boundInSomeOther);
 
-			final int milestoneSize = PROGRESS_MILESTONE_SIZE;
-			AtomicLong nextMilestone = new AtomicLong(milestoneSize);
+			// variables that are bound in all bindings of both sides, so we can hash on them.
+			boundInAllThis.retainAll(boundInAllOther);
+			joinVars = new ArrayList<>(boundInAllThis);
+			final List<Var> keyVars = joinVars;
 
-			this.bindings.stream().parallel().forEach(tvb1 -> {
-				for (TripleVarBinding otherB : aBindingSet.getBindings()) {
-					// always add a merged version of the two bindings, except when they conflict.
-					if (!tvb1.isConflicting2(otherB, overlappingVars)) {
-						gbs.add(tvb1.merge(otherB));
-					}
-				}
-				final long current = progress.incrementAndGet();
+			final Map<List<Object>, List<TripleVarBinding>> index = new HashMap<>();
+			for (TripleVarBinding otherB : aBindingSet.getBindings())
+				index.computeIfAbsent(joinKey(otherB, keyVars), k -> new ArrayList<>()).add(otherB);
 
-				if (totalCount > LARGE_BS_SIZE && current == nextMilestone.get()) {
-					LOG.trace("{}/{} BindingSet merge tasks done!", current * otherBindingSetSize, totalCount);
-					nextMilestone.set(current + milestoneSize);
-				}
+			// hash join: only combine bindings that agree on the join variables. Without
+			// join variables the key is the empty list and this becomes the cartesian
+			// product.
+			Stream<TripleVarBinding> thisStream = this.bindings.stream();
+			if (this.bindings.size() > PARALLEL_THRESHOLD)
+				thisStream = thisStream.parallel();
+			thisStream.forEach(tvb1 -> {
+				List<TripleVarBinding> candidates = index.get(joinKey(tvb1, keyVars));
+				if (candidates != null)
+					for (TripleVarBinding otherB : candidates)
+						addIfCompatible(gbs, tvb1, otherB, overlappingVars);
 			});
 		}
 
 		if (totalCount > LARGE_BS_SIZE)
-			LOG.trace("Merging large BindingSets done!");
+			LOG.warn("Merged large BindingSets on {} into {} bindings.", joinVars, gbs.getBindings().size());
 
 		return gbs;
+	}
+
+	private static void boundVars(Set<TripleVarBinding> someBindings, Set<Var> inAll, Set<Var> inSome) {
+		boolean first = true;
+		for (TripleVarBinding b : someBindings) {
+			Set<Var> vars = b.getVars();
+			inSome.addAll(vars);
+			if (first) {
+				inAll.addAll(vars);
+				first = false;
+			} else {
+				inAll.retainAll(vars);
+			}
+		}
+	}
+
+	private static void addIfCompatible(TripleVarBindingSet aResult, TripleVarBinding b1, TripleVarBinding b2,
+			Set<Var> overlappingVars) {
+		if (!b1.isConflicting2(b2, overlappingVars))
+			aResult.add(b1.merge(b2));
+	}
+
+	/**
+	 * @return the values of the given variables in a form that is equal for values
+	 *         that are {@link Node#sameValueAs(Node)}. The binding must contain all
+	 *         the given variables.
+	 */
+	private static List<Object> joinKey(TripleVarBinding aBinding, List<Var> someVars) {
+		List<Object> key = new ArrayList<>(someVars.size());
+		for (Var v : someVars) {
+			key.add(hashableValue(aBinding.getVarValue(v)));
+		}
+		return key;
+	}
+
+	private static Object hashableValue(Node aNode) {
+		if (!aNode.isLiteral())
+			return aNode;
+		try {
+			Object value = aNode.getLiteralValue();
+			if (value instanceof Number)
+				return ((Number) value).doubleValue();
+			if (value instanceof String)
+				return value;
+		} catch (RuntimeException e) {
+			// ill-formed literal, use the catch-all key below.
+		}
+		// value equality of other datatypes is not reflected by their lexical form, so
+		// they share a single bucket and are compared with sameValueAs afterwards.
+		return Boolean.TRUE;
 	}
 
 	public boolean isEmpty() {
