@@ -461,7 +461,7 @@ public class ReasonerPlan {
 	private void initBindJoin(BindingSet aBindingSet) {
 		this.bindJoinInitialized = true;
 
-		if (!Boolean.parseBoolean(System.getProperty("ke.reasoner.bindjoin", "true")) || !this.useTaskBoard)
+		if (!Boolean.parseBoolean(System.getProperty("ke.reasoner.bindjoin", "false")) || !this.useTaskBoard)
 			return;
 
 		boolean noIncomingFilter = aBindingSet.isEmpty()
